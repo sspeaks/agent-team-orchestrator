@@ -37,6 +37,8 @@ from .web_html import (
     _repo_selector_html,
     _shorten,
     _workspace_metadata_rows,
+    friendly_lock_owner,
+    phase_label,
     phase_option_label,
 )
 from .web_jobs import WebJob, WebJobManager
@@ -789,6 +791,7 @@ class AgentTeamWebApp:
                     "action": _context_url(f"/issues/{issue.id}/actions/reject-plan", repo_context),
                     "method": "post",
                     "button": "Reject plan",
+                    "variant": "secondary",
                     "class_name": "stack",
                     "fields": [
                         {
@@ -887,6 +890,7 @@ class AgentTeamWebApp:
                     "method": "post",
                     "button": "Stop issue",
                     "group": "primary",
+                    "variant": "danger",
                     "class_name": "stack",
                     "fields": [
                         {
@@ -1046,6 +1050,7 @@ class AgentTeamWebApp:
                 "repo": context.repo_path,
             },
             repo_context=context,
+            current_path="/",
         )
 
     def _render_issue_list(self, query: dict[str, list[str]]) -> str:
@@ -1063,14 +1068,15 @@ class AgentTeamWebApp:
         rows = "".join(
             "<tr>"
             f'<td><a href="{_esc(_issue_url(issue.id, context))}">#{issue.id}</a></td>'
-            f"<td>{_esc(issue.status)}</td>"
-            f"<td>{_esc(issue.phase)}</td>"
+            f'<td><span class="badge badge-{_esc(issue.status)}">{_esc(issue.status)}</span></td>'
+            f"<td>{_esc(phase_label(issue.phase))}<br><code>{_esc(issue.phase)}</code></td>"
             f"<td>P{issue.priority}</td>"
-            f"<td>{_esc(issue.title)}</td>"
+            f'<td><a href="{_esc(_issue_url(issue.id, context))}">{_esc(issue.title)}</a></td>'
             f"<td>{_esc(issue.updated_at)}</td>"
             "</tr>"
             for issue in issues
         )
+        result_count = f"{len(issues)} issue{'s' if len(issues) != 1 else ''}"
         table = (
             "<table><thead><tr><th>Issue</th><th>Status</th><th>Phase</th><th>Priority</th><th>Title</th><th>Updated</th></tr></thead>"
             f"<tbody>{rows}</tbody></table>"
@@ -1090,10 +1096,12 @@ class AgentTeamWebApp:
                 <label>Status <select name="status">{option_html}</select></label>
                 <button type="submit">Filter</button>
               </form>
+              <p class="muted">{_esc(result_count)}</p>
               {table}
             </section>
             """,
             repo_context=context,
+            current_path="/issues",
         )
 
     def _render_new_issue(self, query: dict[str, list[str]]) -> str:
@@ -1101,6 +1109,12 @@ class AgentTeamWebApp:
         flash, job = self._flash_context(query)
         repo_value = context.repo_path or ""
         form_action = _context_url("/issues", context)
+        cancel_url = _context_url("/issues", context)
+        repo_options = "".join(f'<option value="{_esc(repo)}"></option>' for repo in context.known_repos)
+        priority_options = "".join(
+            f'<option value="{value}"{" selected" if value == 3 else ""}>P{value}{" (default)" if value == 3 else ""}</option>'
+            for value in range(1, 6)
+        )
         return self._layout(
             "New issue",
             flash,
@@ -1110,16 +1124,19 @@ class AgentTeamWebApp:
               <h2>Create issue</h2>
               <form method="post" action="{_esc(form_action)}" class="stack">
                 {self._csrf_field()}
-                <label>Description <textarea name="description" rows="8" required></textarea></label>
-                <label>Target repo <input name="repo_path" value="{_esc(repo_value)}" placeholder="/path/to/repo" required></label>
-                <label>Priority <input name="priority" type="number" value="3" min="1"></label>
+                <label>Description * <textarea name="description" rows="8" required></textarea></label>
+                <label>Target repo * <input name="repo_path" value="{_esc(repo_value)}" placeholder="/path/to/repo" required list="known-repos"></label>
+                <datalist id="known-repos">{repo_options}</datalist>
+                <label>Priority <select name="priority">{priority_options}</select></label>
+                <p class="muted">Priority scale: 1 = highest, 5 = lowest.</p>
                 <label>Tags <input name="tags" placeholder="comma,separated,tags"></label>
                 <label><input name="ready" type="checkbox" value="1" checked> Make runnable now</label>
-                <button type="submit">Create issue</button>
+                <p><button type="submit">Create issue</button> <a class="button secondary" href="{_esc(cancel_url)}">Cancel</a></p>
               </form>
             </section>
             """,
             repo_context=context,
+            current_path="/issues/new",
         )
 
     def _render_issue_edit(self, issue_id: int, query: dict[str, list[str]]) -> str:
@@ -1153,6 +1170,7 @@ class AgentTeamWebApp:
             </section>
             """,
             repo_context=context,
+            current_path="/issues",
         )
 
     def _render_issue_detail(self, issue_id: int, query: dict[str, list[str]]) -> str:
@@ -1190,6 +1208,7 @@ class AgentTeamWebApp:
                 "repo": context.repo_path,
             },
             repo_context=context,
+            current_path="/issues",
         )
 
     def _render_plan_review(self, issue: Issue, artifacts: list[dict[str, Any]]) -> str:
@@ -1309,6 +1328,7 @@ class AgentTeamWebApp:
             </section>
             """,
             repo_context=context,
+            current_path="/issues",
         )
 
     def _layout(
@@ -1319,6 +1339,7 @@ class AgentTeamWebApp:
         body: str,
         bootstrap: dict[str, Any] | None = None,
         repo_context: RepoContext | None = None,
+        current_path: str | None = None,
     ) -> str:
         context = repo_context or RepoContext(None, self.store.list_known_repos())
         dashboard_url = _context_url("/", context)
@@ -1333,21 +1354,27 @@ class AgentTeamWebApp:
             )
         scripts = _bootstrap_scripts(bootstrap)
         repo_selector = _repo_selector_html(context)
+        active_path = current_path or ("/" if title == "Dashboard" else None)
+        dashboard_current = ' aria-current="page"' if active_path == "/" else ""
+        issues_current = ' aria-current="page"' if active_path == "/issues" else ""
+        create_current = ' aria-current="page"' if active_path == "/issues/new" else ""
+        # Keep the system font stack: this stdlib-only, self-hosted UI intentionally avoids web fonts.
         return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <title>{_esc(title)} - Agent Team</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1120'/%3E%3Ctext x='16' y='22' font-size='18' text-anchor='middle' fill='%2360a5fa' font-family='sans-serif'%3EA%3C/text%3E%3C/svg%3E">
 </head>
 <body>
   <header>
     <h1>Agent Team Orchestrator</h1>
     <div class="header-row">
       <nav>
-        <a href="{_esc(dashboard_url)}">Dashboard</a>
-        <a href="{_esc(issues_url)}">Issues</a>
-        <a href="{_esc(create_url)}">Create issue</a>
+        <a href="{_esc(dashboard_url)}"{dashboard_current}>Dashboard</a>
+        <a href="{_esc(issues_url)}"{issues_current}>Issues</a>
+        <a href="{_esc(create_url)}"{create_current}>Create issue</a>
       </nav>
       {repo_selector}
     </div>
@@ -1585,7 +1612,10 @@ def _clean_exception_message(exc: KeyError) -> str:
 
 
 def _row_payload(row: Any) -> dict[str, Any]:
-    return {key: row[key] for key in row.keys()} if hasattr(row, "keys") else dict(row)
+    data = {key: row[key] for key in row.keys()} if hasattr(row, "keys") else dict(row)
+    if "lock_owner" in data:
+        data["lock_owner_display"] = friendly_lock_owner(data["lock_owner"])
+    return data
 
 
 def _issue_payload(issue: Issue) -> dict[str, Any]:
@@ -1601,6 +1631,7 @@ def _issue_payload(issue: Issue) -> dict[str, Any]:
         "priority": issue.priority,
         "tags": issue.tags,
         "lock_owner": issue.lock_owner,
+        "lock_owner_display": friendly_lock_owner(issue.lock_owner),
         "lock_expires_at": issue.lock_expires_at,
         "current_run_id": issue.current_run_id,
         "blocked_summary": issue.blocked_summary,

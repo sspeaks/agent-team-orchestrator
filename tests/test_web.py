@@ -25,7 +25,7 @@ from agent_team.config import AppConfig
 from agent_team.models import HumanInputRequestDraft, utc_now_iso
 from agent_team.orchestrator import Orchestrator, ProcessResult
 from agent_team.web import AgentTeamWebApp, LOG_TAIL_BYTES, WebJob, serve_web, serve_web_and_worker
-from agent_team.web_html import _render_blocked_reason, _render_closed_synopsis
+from agent_team.web_html import _recent_runs_table, _render_blocked_reason, _render_closed_synopsis, friendly_lock_owner
 
 
 class WebRenderingTests(unittest.TestCase):
@@ -116,6 +116,29 @@ class WebRenderingTests(unittest.TestCase):
         )
         self.assertIn("Full blocked details should be immediately readable.", rendered)
         self.assertIn("Raw runner error", rendered)
+
+    def test_friendly_lock_owner_summarizes_agent_lock_tokens(self) -> None:
+        owner = 'agent-team-lock:v1:{"hostname":"h1","pid":42,"runner":"copilot-cli","extra":"ignored"}'
+
+        rendered = friendly_lock_owner(owner)
+
+        self.assertIn("h1", rendered)
+        self.assertIn("copilot-cli", rendered)
+        self.assertIn("pid 42", rendered)
+        self.assertNotIn("agent-team-lock:v1:", rendered)
+
+    def test_recent_runs_table_collapses_consecutive_identical_runs(self) -> None:
+        rows = [
+            {"issue_id": 7, "phase": "research", "status": "success", "summary": "same summary"},
+            {"issue_id": 7, "phase": "research", "status": "success", "summary": "same summary"},
+            {"issue_id": 7, "phase": "plan", "status": "success", "summary": "different phase"},
+        ]
+
+        rendered = _recent_runs_table(rows)
+
+        self.assertIn("×2", rendered)
+        self.assertEqual(rendered.count("same summary"), 1)
+        self.assertIn("different phase", rendered)
 
 
 class WebTests(unittest.TestCase):
@@ -222,6 +245,55 @@ class WebTests(unittest.TestCase):
         self.assertIn("<details class=\"panel diagnostics\" data-dashboard-diagnostics>", dashboard)
         self.assertNotIn("<h2>Web jobs</h2>", dashboard)
         self.assertIn("draft", dashboard)
+
+    def test_issue_list_renders_accessible_issue_summary_cells(self) -> None:
+        issue = self.store.create_issue("merge approval list issue", "desc", priority=4, ready=True)
+        self._move_to_merge_approval(issue.id)
+
+        html = self.get("/issues")
+
+        self.assertIn(f'<td><a href="/issues/{issue.id}">merge approval list issue</a></td>', html)
+        self.assertIn("Merge approval needed", html)
+        self.assertIn("<code>awaiting_merge_approval</code>", html)
+        self.assertIn('<span class="badge badge-open">open</span>', html)
+        self.assertIn('<p class="muted">1 issue</p>', html)
+
+    def test_new_issue_form_exposes_dark_theme_usability_controls(self) -> None:
+        html = self.get("/issues/new")
+
+        self.assertIn('<datalist id="known-repos">', html)
+        self.assertIn('<select name="priority">', html)
+        self.assertIn("Priority scale: 1 = highest, 5 = lowest.", html)
+        self.assertIn('href="/issues">Cancel</a>', html)
+        self.assertIn("Description *", html)
+        self.assertIn("Target repo *", html)
+        self.assertIn('name="description" rows="8" required', html)
+        self.assertIn('name="repo_path" value="" placeholder="/path/to/repo" required list="known-repos"', html)
+
+    def test_layout_marks_current_nav_link(self) -> None:
+        dashboard = self.get("/")
+        issues = self.get("/issues")
+        new_issue = self.get("/issues/new")
+
+        self.assertIn('<a href="/" aria-current="page">Dashboard</a>', dashboard)
+        self.assertIn('<a href="/issues" aria-current="page">Issues</a>', issues)
+        self.assertIn('<a href="/issues/new" aria-current="page">Create issue</a>', new_issue)
+
+    def test_active_lock_owner_renders_friendly_summary_outside_diagnostics(self) -> None:
+        owner = 'agent-team-lock:v1:{"hostname":"h1","pid":42,"runner":"copilot-cli","started_at":"2026-07-07T00:00:00+00:00"}'
+        issue = self.store.create_issue("locked issue", "desc", ready=True)
+        self.assertTrue(self.store.acquire_lock(issue.id, owner, 60, "run-lock"))
+
+        detail = self.get(f"/issues/{issue.id}")
+        hero = detail[detail.index('<section class="hero issue-hero">') : detail.index("Workflow progress")]
+        dashboard = self.get("/")
+        active_work = dashboard[dashboard.index("<h2>Active work</h2>") : dashboard.index("<h2>Approval needed</h2>")]
+
+        for rendered in (hero, active_work):
+            self.assertIn("h1", rendered)
+            self.assertIn("copilot-cli", rendered)
+            self.assertIn("pid 42", rendered)
+            self.assertNotIn("agent-team-lock:v1:", rendered)
 
     def test_web_create_can_make_issue_ready(self) -> None:
         self.post(
@@ -2184,6 +2256,9 @@ setTimeout(() => {{
             self.assertEqual(response.headers.get("Cache-Control"), "no-store")
             self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertIn(".danger-zone", styles)
+        self.assertIn("color-scheme: dark", styles)
+        self.assertIn(":focus-visible", styles)
+        self.assertIn(".badge", styles)
         self.assertIn(".diagnostics-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));", styles)
         self.assertIn(".diagnostics-grid > * { min-width: 0; }", styles)
         self.assertIn(".diagnostics [data-dashboard-list] { max-width: 100%; overflow-x: auto; }", styles)

@@ -24,6 +24,7 @@ from .web_html import (
     _render_pull_request_monitoring_panel,
     _runtime_summary,
     _summary_card,
+    friendly_lock_owner,
     phase_label,
 )
 from .web_jobs import WebJob
@@ -44,7 +45,7 @@ def render_dashboard_body(
                  <h2>What needs attention now</h2>
                  <p class="muted">Prioritized work buckets first; diagnostics stay available when you need them.</p>
                  <p class="muted" data-runtime-status>{_esc(_runtime_summary(payload["runtime"]))}</p>
-                 <p class="live-status" data-live-status aria-live="polite">Live updates enabled</p>
+                  <p class="live-status" data-live-status aria-live="polite">Live updates enabled</p>
                </div>
               <form method="post" action="{_esc(run_next_url)}" class="hero-action">
                 {csrf_field}
@@ -200,13 +201,14 @@ def render_issue_detail_body(
                 <h2 data-issue-title>{_esc(issue.title)}</h2>
                 <p class="phase-line">
                   <strong data-issue-phase-label>{_esc(phase_label(issue.phase))}</strong>
-                  <span class="muted">Raw phase: <code data-issue-phase>{_esc(issue.phase)}</code> &middot; Status: <strong data-issue-status>{_esc(issue.status)}</strong></span>
+                  <span class="muted">Status: <strong data-issue-status>{_esc(issue.status)}</strong></span>
                 </p>
                 <p class="live-status" data-live-status aria-live="polite">Live updates enabled</p>
+                <span data-issue-phase hidden>{_esc(issue.phase)}</span>
               </div>
               <dl class="hero-facts">
                 <dt>Current run</dt><dd data-current-run>{_esc(issue.current_run_id or "none")}</dd>
-                <dt>Lock owner</dt><dd data-lock-owner>{_esc(issue.lock_owner or "none")}</dd>
+                <dt>Lock owner</dt><dd data-lock-owner>{_esc(friendly_lock_owner(issue.lock_owner) or "none")}</dd>
                 <dt>Lock expires</dt><dd data-lock-expiry>{_esc(issue.lock_expires_at or "none")}</dd>
                 <dt>Queued browser action</dt><dd data-active-job>{_esc(_active_job_text(payload["active_job"]))}</dd>
               </dl>

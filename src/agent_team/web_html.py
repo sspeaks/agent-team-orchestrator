@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from typing import Any
 
 from .pull_requests import is_safe_pull_request_url
@@ -80,6 +81,29 @@ def _shorten(value: object, limit: int = 90) -> str:
     return text[: max(0, limit - 1)] + "..."
 
 
+def friendly_lock_owner(raw: object) -> str:
+    text = "" if raw is None else str(raw)
+    prefix = "agent-team-lock:v1:"
+    if not text:
+        return ""
+    if not text.startswith(prefix):
+        return _shorten(text, 48)
+    try:
+        payload = json.loads(text[len(prefix) :])
+        if not isinstance(payload, dict):
+            return _shorten(text, 48)
+        parts = [
+            str(payload[key]).strip()
+            for key in ("hostname", "runner")
+            if payload.get(key) is not None and str(payload[key]).strip()
+        ]
+        if payload.get("pid") is not None:
+            parts.append(f"pid {payload['pid']}")
+        return " · ".join(parts) or _shorten(text, 48)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return _shorten(text, 48)
+
+
 def _runtime_summary(runtime: dict[str, Any]) -> str:
     if runtime.get("mode") == "serve":
         return (
@@ -153,23 +177,43 @@ def _render_closed_synopsis(synopsis: dict[str, Any] | None) -> str:
 
     change_excerpt = ""
     if synopsis.get("change_excerpt"):
-        change_excerpt = f'<p class="closed-synopsis-change">{_esc(synopsis["change_excerpt"])}</p>'
+        change_excerpt = f'<p class="closed-synopsis-change">{_minimal_markdown_html(synopsis["change_excerpt"])}</p>'
     merge_summary = ""
     if synopsis.get("merge_summary"):
-        merge_summary = f'<p class="closed-synopsis-merge">{_esc(synopsis["merge_summary"])}</p>'
+        merge_summary = f'<p class="closed-synopsis-merge">{_minimal_markdown_html(synopsis["merge_summary"])}</p>'
+    read_full = _closed_synopsis_read_full_link(synopsis)
     pull_request = _closed_synopsis_pull_request_html(synopsis)
     links = _closed_synopsis_links_html(synopsis)
     return f"""
             <section class="panel closed-synopsis-panel" data-closed-synopsis>
               <h2>Closed synopsis</h2>
-              <p class="closed-synopsis-summary">{_esc(synopsis.get("summary") or synopsis.get("headline"))}</p>
+              <p class="closed-synopsis-summary">{_minimal_markdown_html(synopsis.get("summary") or synopsis.get("headline"))}</p>
               <p class="muted">{_esc(_closed_synopsis_details(synopsis))}</p>
               {change_excerpt}
               {merge_summary}
+              {read_full}
               {pull_request}
               {links}
             </section>
     """
+
+
+def _minimal_markdown_html(value: object) -> str:
+    escaped = _esc(value)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    return escaped.replace("**", "").replace("`", "")
+
+
+def _closed_synopsis_read_full_link(synopsis: dict[str, Any]) -> str:
+    relative_path = synopsis.get("source")
+    if not relative_path or relative_path == "fallback":
+        relative_path = synopsis.get("change_source")
+    links = [link for link in synopsis.get("links", []) if link and link.get("url")]
+    link = next((link for link in links if link.get("relative_path") == relative_path), links[0] if links else None)
+    if link is None:
+        return ""
+    return f'<p><a href="{_esc(link["url"])}">Read full synopsis</a></p>'
 
 
 def _render_human_input_panel(human_input: dict[str, Any]) -> str:
@@ -383,15 +427,15 @@ def _format_bytes(size: int) -> str:
 
 
 def _bootstrap_scripts(bootstrap: dict[str, Any] | None) -> str:
-    if bootstrap is None:
-        return ""
-    payload = json.dumps(bootstrap, ensure_ascii=True, sort_keys=True).replace("</", "<\\/")
-    return (
-        '<script id="agent-team-bootstrap" type="application/json">'
-        f"{payload}"
-        "</script>\n"
-        '<script src="/static/app.js"></script>'
-    )
+    bootstrap_json = ""
+    if bootstrap is not None:
+        payload = json.dumps(bootstrap, ensure_ascii=True, sort_keys=True).replace("</", "<\\/")
+        bootstrap_json = (
+            '<script id="agent-team-bootstrap" type="application/json">'
+            f"{payload}"
+            "</script>\n"
+        )
+    return f'{bootstrap_json}<script src="/static/app.js"></script>'
 
 
 def _manager_controls_html(controls: list[dict[str, Any]], csrf_token: str) -> str:
@@ -450,12 +494,14 @@ def _manager_control_html(control: dict[str, Any], csrf_token: str) -> str:
     class_attr = f' class="{_esc(control.get("class_name"))}"' if control.get("class_name") else ""
     fields = "".join(_manager_control_field_html(field) for field in control.get("fields", []))
     legend = _esc(control.get("button", "Submit"))
+    variant = control.get("variant")
+    button_class = f' class="{_esc(variant)}"' if variant else ""
     return (
         f'<form method="{_esc(control.get("method", "post"))}" action="{_esc(control.get("action", ""))}"{class_attr}>'
         f"<fieldset><legend>{legend}</legend>"
         f"{_csrf_field_html(csrf_token)}"
         f"{fields}"
-        f'<button type="submit">{legend}</button>'
+        f'<button type="submit"{button_class}>{legend}</button>'
         "</fieldset>"
         "</form>"
     )
@@ -537,7 +583,7 @@ def _active_locks_table(rows: list[Any], repo_context: RepoContext | None = None
         "<tr>"
         f'<td><a href="{_esc(_issue_url(row["id"], repo_context))}">#{row["id"]}</a></td>'
         f"<td>{_esc(phase_label(row['phase']))}<br><code>{_esc(row['phase'])}</code></td>"
-        f"<td>{_esc(row['lock_owner'])}</td>"
+        f"<td>{_esc(friendly_lock_owner(row['lock_owner']))}</td>"
         f"<td>{_esc(row['lock_expires_at'])}</td>"
         f"<td>{_esc(_shorten(row['title']))}</td>"
         "</tr>"
@@ -584,14 +630,42 @@ def _row_value(row: Any, key: str) -> Any:
 def _recent_runs_table(rows: list[Any], repo_context: RepoContext | None = None) -> str:
     if not rows:
         return "<p>No runs yet.</p>"
-    items = "".join(
+    collapsed = _collapse_recent_runs(rows)
+    items = "".join(_recent_run_item(row, repo_context) for row in collapsed)
+    return f'<ul class="item-list compact-run-list">{items}</ul>'
+
+
+def _recent_run_item(row: dict[str, Any], repo_context: RepoContext | None) -> str:
+    count = f' <span class="muted">×{row["count"]}</span>' if row["count"] > 1 else ""
+    return (
         "<li>"
         f'<strong><a href="{_esc(_issue_url(row["issue_id"], repo_context))}">Issue #{row["issue_id"]}</a> - {_esc(phase_label(row["phase"]))} - {_esc(row["status"])}</strong>'
+        f"{count}"
         f'<span class="muted">{_esc(_shorten(row["summary"] or "No summary recorded.", 140))}</span>'
         "</li>"
-        for row in rows
     )
-    return f'<ul class="item-list compact-run-list">{items}</ul>'
+
+
+def _collapse_recent_runs(rows: list[Any]) -> list[dict[str, Any]]:
+    collapsed: list[dict[str, Any]] = []
+    previous_key: tuple[object, object, object, object] | None = None
+    for row in rows:
+        summary = row["summary"] or ""
+        key = (row["issue_id"], row["phase"], row["status"], summary)
+        if collapsed and key == previous_key:
+            collapsed[-1]["count"] += 1
+            continue
+        collapsed.append(
+            {
+                "issue_id": row["issue_id"],
+                "phase": row["phase"],
+                "status": row["status"],
+                "summary": summary,
+                "count": 1,
+            }
+        )
+        previous_key = key
+    return collapsed
 
 
 def _recently_merged_table(rows: list[Any], repo_context: RepoContext | None = None) -> str:

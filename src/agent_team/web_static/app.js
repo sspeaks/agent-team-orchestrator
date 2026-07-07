@@ -2,12 +2,243 @@
   "use strict";
 
   var bootstrapEl = document.getElementById("agent-team-bootstrap");
-  if (!bootstrapEl) {
-    return;
+  var bootstrap = bootstrapEl ? JSON.parse(bootstrapEl.textContent || "{}") : {};
+  var logPaused = false;
+  var isoUtcPattern = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00/g;
+  var relativeDateFormatter = typeof Intl !== "undefined" && Intl.DateTimeFormat
+    ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" })
+    : null;
+
+  function onReady(callback) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", callback, { once: true });
+    } else {
+      callback();
+    }
   }
 
-  var bootstrap = JSON.parse(bootstrapEl.textContent || "{}");
-  var logPaused = false;
+  function relativeTimeText(date) {
+    var diffMs = Date.now() - date.getTime();
+    if (!Number.isFinite(diffMs) || diffMs < 0) {
+      return relativeDateFormatter ? relativeDateFormatter.format(date) : date.toLocaleDateString();
+    }
+    var minutes = Math.floor(diffMs / 60000);
+    if (minutes < 1) {
+      return "just now";
+    }
+    if (minutes < 60) {
+      return minutes + "m ago";
+    }
+    var hours = Math.floor(minutes / 60);
+    if (hours < 24) {
+      return hours + "h ago";
+    }
+    var days = Math.floor(hours / 24);
+    if (days < 30) {
+      return days + "d ago";
+    }
+    return relativeDateFormatter ? relativeDateFormatter.format(date) : date.toLocaleDateString();
+  }
+
+  function isRelativeTimeBlocked(node) {
+    var element = node.nodeType === 1 ? node : node.parentElement;
+    while (element) {
+      var tag = element.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "TIME") {
+        return true;
+      }
+      if (
+        element.classList &&
+        (element.classList.contains("reltime") || element.getAttribute("data-reltime-processed") === "true")
+      ) {
+        return true;
+      }
+      element = element.parentElement;
+    }
+    return false;
+  }
+
+  function updateRelativeTimeSpans(root) {
+    var scope = root || document;
+    if (!scope.querySelectorAll) {
+      return;
+    }
+    Array.prototype.forEach.call(scope.querySelectorAll(".reltime[data-iso]"), function (span) {
+      var date = new Date(span.getAttribute("data-iso"));
+      if (!Number.isNaN(date.getTime())) {
+        span.textContent = relativeTimeText(date);
+        span.title = date.toLocaleString();
+      }
+    });
+  }
+
+  function wrapIsoTextNode(textNode) {
+    var text = textNode.nodeValue || "";
+    isoUtcPattern.lastIndex = 0;
+    if (!isoUtcPattern.test(text)) {
+      return;
+    }
+    isoUtcPattern.lastIndex = 0;
+    var fragment = document.createDocumentFragment();
+    var lastIndex = 0;
+    var match;
+    while ((match = isoUtcPattern.exec(text)) !== null) {
+      var iso = match[0];
+      var date = new Date(iso);
+      if (Number.isNaN(date.getTime())) {
+        continue;
+      }
+      if (match.index > lastIndex) {
+        fragment.append(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      var span = el("span", "reltime", relativeTimeText(date));
+      span.title = date.toLocaleString();
+      span.setAttribute("data-iso", iso);
+      span.setAttribute("data-reltime-processed", "true");
+      fragment.append(span);
+      lastIndex = match.index + iso.length;
+    }
+    if (lastIndex === 0) {
+      return;
+    }
+    if (lastIndex < text.length) {
+      fragment.append(document.createTextNode(text.slice(lastIndex)));
+    }
+    textNode.parentNode.replaceChild(fragment, textNode);
+  }
+
+  function enhanceRelativeTimestamps(root) {
+    var scope = root || document.body;
+    if (!scope || !document.createTreeWalker || typeof NodeFilter === "undefined") {
+      return;
+    }
+    updateRelativeTimeSpans(scope);
+    var textNodes = [];
+    var walker = document.createTreeWalker(
+      scope,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode: function (node) {
+          if (!node.nodeValue || node.nodeValue.indexOf("+00:00") === -1 || isRelativeTimeBlocked(node)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      }
+    );
+    while (walker.nextNode()) {
+      textNodes.push(walker.currentNode);
+    }
+    textNodes.forEach(wrapIsoTextNode);
+  }
+
+  function enhanceFlashNotices() {
+    if (!document.querySelectorAll) {
+      return;
+    }
+    Array.prototype.forEach.call(document.querySelectorAll(".notice"), function (notice) {
+      if (notice.getAttribute("data-notice-enhanced") === "true") {
+        return;
+      }
+      notice.setAttribute("data-notice-enhanced", "true");
+      var button = el("button", "notice-dismiss", "\u00d7");
+      button.type = "button";
+      button.setAttribute("aria-label", "Dismiss");
+      button.addEventListener("click", function () {
+        notice.remove();
+      });
+      notice.append(document.createTextNode(" "), button);
+      window.setTimeout(function () {
+        if (notice.isConnected) {
+          notice.remove();
+        }
+      }, 6000);
+    });
+  }
+
+  function cleanFlashUrl() {
+    if (!window.history || !window.history.replaceState) {
+      return;
+    }
+    try {
+      var url = new URL(window.location.href);
+      var before = url.search;
+      url.searchParams.delete("flash");
+      url.searchParams.delete("job");
+      if (url.search !== before) {
+        window.history.replaceState(window.history.state, document.title, url.pathname + url.search + url.hash);
+      }
+    } catch (error) {
+      return;
+    }
+  }
+
+  function enhanceIssuesFilter() {
+    var path = window.location && typeof window.location.pathname === "string" ? window.location.pathname : "";
+    if (!document.querySelector || path.replace(/\/+$/, "") !== "/issues") {
+      return;
+    }
+    var select = document.querySelector('main form[action="/issues"] select[name="status"]');
+    if (!select || select.getAttribute("data-filter-enhanced") === "true") {
+      return;
+    }
+    select.setAttribute("data-filter-enhanced", "true");
+    select.addEventListener("change", function () {
+      var form = select.form;
+      if (!form) {
+        return;
+      }
+      if (form.requestSubmit) {
+        form.requestSubmit();
+      } else {
+        form.submit();
+      }
+    });
+  }
+
+  function isInteractiveClickTarget(target) {
+    return !!(target && target.closest && target.closest("a, button, input, select"));
+  }
+
+  function enhanceIssueRows() {
+    var path = window.location && typeof window.location.pathname === "string" ? window.location.pathname : "";
+    if (!document.querySelectorAll || path.replace(/\/+$/, "") !== "/issues") {
+      return;
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("main table tbody tr"), function (row) {
+      if (row.getAttribute("data-row-click-enhanced") === "true") {
+        return;
+      }
+      var link = row.querySelector('a[href]');
+      if (!link) {
+        return;
+      }
+      row.setAttribute("data-row-click-enhanced", "true");
+      row.addEventListener("click", function (event) {
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey ||
+          isInteractiveClickTarget(event.target)
+        ) {
+          return;
+        }
+        window.location.href = link.href;
+      });
+    });
+  }
+
+  function runProgressiveEnhancements(root) {
+    enhanceRelativeTimestamps(root || document.body);
+    if (!root || root === document || root === document.body) {
+      enhanceFlashNotices();
+      enhanceIssuesFilter();
+      enhanceIssueRows();
+    }
+  }
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -138,7 +369,7 @@
     var ul = el("ul", "item-list");
     items.forEach(function (item) {
       var li = issueLine(item);
-      li.append(el("br"), el("span", "muted", "owner " + (item.lock_owner || "unknown") + " - expires " + (item.lock_expires_at || "unknown")));
+      li.append(el("br"), el("span", "muted", "owner " + (item.lock_owner_display || item.lock_owner || "unknown") + " - expires " + (item.lock_expires_at || "unknown")));
       ul.append(li);
     });
     container.replaceChildren(ul);
@@ -382,6 +613,32 @@
     list.append(item);
   }
 
+  function escapeSynopsisHtml(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function minimalMarkdownHtml(value) {
+    return escapeSynopsisHtml(value)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*/g, "")
+      .replace(/`/g, "");
+  }
+
+  function elMarkdown(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    node.innerHTML = minimalMarkdownHtml(text);
+    return node;
+  }
+
   function renderClosedSynopsis(container, synopsis) {
     if (!container) {
       return;
@@ -407,14 +664,14 @@
     }
     var nodes = [
       el("h2", null, "Closed synopsis"),
-      el("p", "closed-synopsis-summary", synopsis.summary || synopsis.headline || "No detailed closed synopsis is available."),
+      elMarkdown("p", "closed-synopsis-summary", synopsis.summary || synopsis.headline || "No detailed closed synopsis is available."),
       el("p", "muted", details.join(" - "))
     ];
     if (synopsis.change_excerpt) {
-      nodes.push(el("p", "closed-synopsis-change", synopsis.change_excerpt));
+      nodes.push(elMarkdown("p", "closed-synopsis-change", synopsis.change_excerpt));
     }
     if (synopsis.merge_summary) {
-      nodes.push(el("p", "closed-synopsis-merge", synopsis.merge_summary));
+      nodes.push(elMarkdown("p", "closed-synopsis-merge", synopsis.merge_summary));
     }
     if (synopsis.pull_request) {
       nodes.push(renderPullRequestSynopsis(synopsis.pull_request));
@@ -693,6 +950,7 @@
     if (jobs) renderJobs(jobs, data.jobs);
     setText("[data-runtime-status]", runtimeText(data.runtime));
     setLiveStatus("Updated " + data.generated_at, false);
+    runProgressiveEnhancements(document.body);
   }
 
   function jobText(job) {
@@ -727,7 +985,7 @@
     setText("[data-issue-tags]", data.issue.tags);
     setText("[data-issue-description]", data.issue.description);
     setText("[data-current-run]", data.issue.current_run_id);
-    setText("[data-lock-owner]", data.issue.lock_owner);
+    setText("[data-lock-owner]", data.issue.lock_owner_display || data.issue.lock_owner);
     setText("[data-lock-expiry]", data.issue.lock_expires_at);
     setText("[data-active-job]", jobText(data.active_job));
     setText("[data-next-action]", data.next_action);
@@ -748,6 +1006,7 @@
       data.manager_controls_signature
     );
     setLiveStatus("Updated " + data.generated_at, false);
+    runProgressiveEnhancements(document.body);
   }
 
   function updateLog(data) {
@@ -766,6 +1025,9 @@
     output.textContent = log.content || "";
     if (wasAtBottom) {
       output.scrollTop = output.scrollHeight;
+    }
+    if (meta) {
+      enhanceRelativeTimestamps(meta);
     }
   }
 
@@ -807,4 +1069,9 @@
       return fetchJson(bootstrap.log_api_url || ("/api/issues/" + issueId + "/logs/current")).then(updateLog);
     }, 2000);
   }
+
+  onReady(function () {
+    cleanFlashUrl();
+    runProgressiveEnhancements(document.body);
+  });
 }());
